@@ -69,11 +69,12 @@ impl GitRepoStatusModel {
         }
     }
 
-    /// Force a metadata refresh (branch names, diff stats).
-    pub fn refresh_metadata(&self, ctx: &mut ModelContext<Self>) {
+    /// Refresh after a prompt redraw. Local repos skip it while their watcher
+    /// is active; remote ones have no watcher and always request a snapshot.
+    pub fn refresh_metadata_for_prompt(&self, ctx: &mut ModelContext<Self>) {
         match self {
             #[cfg(feature = "local_fs")]
-            Self::Local(m) => m.update(ctx, |m, ctx| m.refresh_metadata(ctx)),
+            Self::Local(m) => m.update(ctx, |m, ctx| m.refresh_metadata_for_prompt(ctx)),
             Self::Remote(m) => m.update(ctx, |m, ctx| m.request_snapshot(ctx)),
         }
     }

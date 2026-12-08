@@ -113,10 +113,19 @@ impl LocalGitRepoStatusModel {
         &self.repo_path
     }
 
-    /// Manually trigger a metadata refresh.  Called by the terminal view after
-    /// events that may have changed git state (block completed, agent file
-    /// edits, etc.).
-    pub fn refresh_metadata(&mut self, ctx: &mut ModelContext<Self>) {
+    /// Refresh requested by a prompt redraw. A registered watcher already
+    /// refreshes on git changes, so reload only without one, or when there is
+    /// no data and no load in flight.
+    pub fn refresh_metadata_for_prompt(&mut self, ctx: &mut ModelContext<Self>) {
+        let watched = self.subscriber_id.is_some();
+        let has_data = self.metadata.is_some() || self.computing_metadata_abort_handle.is_some();
+        if watched && has_data {
+            return;
+        }
+        self.refresh_metadata(ctx);
+    }
+
+    fn refresh_metadata(&mut self, ctx: &mut ModelContext<Self>) {
         if let Some(handle) = self.computing_metadata_abort_handle.take() {
             handle.abort();
         }
@@ -136,6 +145,7 @@ impl LocalGitRepoStatusModel {
         result: anyhow::Result<GitStatusMetadata>,
         ctx: &mut ModelContext<Self>,
     ) {
+        self.computing_metadata_abort_handle = None;
         match result {
             Ok(metadata) => {
                 self.metadata = Some(metadata);
