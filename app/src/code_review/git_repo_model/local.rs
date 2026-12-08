@@ -25,6 +25,11 @@ pub struct LocalGitRepoStatusModel {
     subscriber_id: Option<SubscriberId>,
     metadata: Option<GitStatusMetadata>,
     computing_metadata_abort_handle: Option<SpawnedFutureHandle>,
+    /// Main branch from the last load, reused until HEAD or a ref changes.
+    main_branch_name: Option<String>,
+    /// Bumped when `main_branch_name` is cleared, so a load started before
+    /// the change cannot store its stale answer.
+    main_branch_generation: u64,
 }
 
 impl Entity for LocalGitRepoStatusModel {
@@ -45,6 +50,8 @@ impl LocalGitRepoStatusModel {
             subscriber_id: None,
             metadata: None,
             computing_metadata_abort_handle: None,
+            main_branch_name: None,
+            main_branch_generation: 0,
         };
 
         // Kick off initial metadata computation.
@@ -81,7 +88,11 @@ impl LocalGitRepoStatusModel {
             let throttled_tx_clone = throttled_tx;
             ctx.spawn_stream_local(
                 repository_update_rx,
-                move |_me, update: RepositoryUpdate, _ctx| {
+                move |me, update: RepositoryUpdate, _ctx| {
+                    if Self::invalidates_main_branch(&update) {
+                        me.main_branch_name = None;
+                        me.main_branch_generation += 1;
+                    }
                     if Self::should_refresh_metadata(&update) {
                         let _ = throttled_tx_clone.try_send(());
                     }
@@ -130,10 +141,12 @@ impl LocalGitRepoStatusModel {
             handle.abort();
         }
         let repo_path_buf = self.repo_path.clone();
+        let known_main_branch = self.main_branch_name.clone();
+        let generation = self.main_branch_generation;
         self.computing_metadata_abort_handle = Some(ctx.spawn(
-            async move { Self::load_metadata(repo_path_buf).await },
-            |me, result, ctx| {
-                me.handle_metadata_result(result, ctx);
+            async move { Self::load_metadata(repo_path_buf, known_main_branch).await },
+            move |me, result, ctx| {
+                me.handle_metadata_result(result, generation, ctx);
             },
         ));
     }
@@ -143,11 +156,15 @@ impl LocalGitRepoStatusModel {
     fn handle_metadata_result(
         &mut self,
         result: anyhow::Result<GitStatusMetadata>,
+        generation: u64,
         ctx: &mut ModelContext<Self>,
     ) {
         self.computing_metadata_abort_handle = None;
         match result {
             Ok(metadata) => {
+                if generation == self.main_branch_generation {
+                    self.main_branch_name = Some(metadata.main_branch_name.clone());
+                }
                 self.metadata = Some(metadata);
             }
             Err(e) => {
@@ -156,6 +173,12 @@ impl LocalGitRepoStatusModel {
             }
         }
         ctx.emit(GitRepoStatusEvent::MetadataChanged);
+    }
+
+    /// The main branch comes from `origin/HEAD`, known branch names or, as a
+    /// last resort, the current branch, so any HEAD or ref change can move it.
+    fn invalidates_main_branch(update: &RepositoryUpdate) -> bool {
+        update.commit_updated || update.remote_ref_updated
     }
 
     /// Decide whether a `RepositoryUpdate` warrants a metadata refresh.
@@ -248,9 +271,14 @@ impl LocalGitRepoStatusModel {
     /// This reuses logic extracted from `DiffStateModel::load_metadata_for_repo`
     /// but only computes the HEAD (uncommitted) stats since that's all the git
     /// chip needs.
-    async fn load_metadata(repo_path: PathBuf) -> anyhow::Result<GitStatusMetadata> {
-        // Detect main branch.
-        let main_branch_name = detect_main_branch(&repo_path).await?;
+    async fn load_metadata(
+        repo_path: PathBuf,
+        known_main_branch: Option<String>,
+    ) -> anyhow::Result<GitStatusMetadata> {
+        let main_branch_name = match known_main_branch {
+            Some(name) => name,
+            None => detect_main_branch(&repo_path).await?,
+        };
         // Detect current branch (using the display variant so detached HEAD
         // shows the short SHA instead of the literal "HEAD").
         let current_branch_name = detect_current_branch_display(&repo_path).await?;
@@ -280,6 +308,8 @@ impl LocalGitRepoStatusModel {
             subscriber_id: None,
             metadata,
             computing_metadata_abort_handle: None,
+            main_branch_name: None,
+            main_branch_generation: 0,
         }
     }
 

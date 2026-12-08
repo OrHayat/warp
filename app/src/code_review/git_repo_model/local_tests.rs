@@ -48,6 +48,30 @@ fn parse_branch_tracking_counts_accepts_git_rev_list_output() {
     );
 }
 
+#[test]
+fn main_branch_is_invalidated_by_head_and_ref_changes_only() {
+    let mut file_edit = RepositoryUpdate::default();
+    file_edit
+        .modified
+        .insert(TargetFile::new(PathBuf::from("/repo/src/main.rs"), false));
+    assert!(!LocalGitRepoStatusModel::invalidates_main_branch(
+        &file_edit
+    ));
+
+    for update in [
+        RepositoryUpdate {
+            commit_updated: true,
+            ..Default::default()
+        },
+        RepositoryUpdate {
+            remote_ref_updated: true,
+            ..Default::default()
+        },
+    ] {
+        assert!(LocalGitRepoStatusModel::invalidates_main_branch(&update));
+    }
+}
+
 #[cfg(feature = "local_fs")]
 mod model {
     use repo_metadata::DirectoryWatcher;
@@ -88,6 +112,23 @@ mod model {
         app.add_model(move |_| LocalGitRepoStatusModel::new_for_test(repository, metadata))
     }
 
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let status = command::blocking::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
     #[test]
     fn prompt_refresh_loads_only_without_watcher_or_data() {
         App::test((), |mut app| async move {
@@ -111,6 +152,49 @@ mod model {
                     );
                 });
             }
+        });
+    }
+
+    #[test]
+    fn load_metadata_reuses_known_main_branch() {
+        App::test((), |_app| async move {
+            let temp_dir = tempfile::TempDir::new().unwrap();
+            git(temp_dir.path(), &["init", "-q"]);
+            git(
+                temp_dir.path(),
+                &["commit", "-q", "--allow-empty", "-m", "init"],
+            );
+            let path = temp_dir.path().to_path_buf();
+
+            let known = LocalGitRepoStatusModel::load_metadata(
+                path.clone(),
+                Some("origin/trunk".to_owned()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(known.main_branch_name, "origin/trunk");
+
+            let detected = LocalGitRepoStatusModel::load_metadata(path, None)
+                .await
+                .unwrap();
+            assert_eq!(detected.main_branch_name, "main");
+        });
+    }
+
+    #[test]
+    fn stale_load_does_not_cache_main_branch() {
+        App::test((), |mut app| async move {
+            let temp_dir = tempfile::TempDir::new().unwrap();
+            let repository = repository(&mut app, &temp_dir);
+            let model = test_model(&mut app, &repository, None);
+            model.update(&mut app, |model, ctx| {
+                model.main_branch_generation = 1;
+                model.handle_metadata_result(Ok(metadata("stale")), 0, ctx);
+                assert_eq!(model.main_branch_name, None);
+
+                model.handle_metadata_result(Ok(metadata("main")), 1, ctx);
+                assert_eq!(model.main_branch_name.as_deref(), Some("main"));
+            });
         });
     }
 }
