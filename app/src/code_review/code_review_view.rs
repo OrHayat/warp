@@ -6405,6 +6405,7 @@ impl CodeReviewView {
             GitRepoStatusEvent::MetadataChanged => {
                 me.update_git_operations_ui(ctx);
             }
+            GitRepoStatusEvent::ConfigChanged => {}
         });
         self.git_repo_status = Some(handle);
     }

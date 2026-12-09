@@ -328,12 +328,35 @@ impl Repository {
 
     #[cfg(feature = "local_fs")]
     fn enqueue_remote_ref_update(&mut self, ctx: &mut ModelContext<Self>) {
+        self.enqueue_git_update(
+            RepositoryUpdate {
+                remote_ref_updated: true,
+                ..Default::default()
+            },
+            ctx,
+        );
+    }
+
+    #[cfg(feature = "local_fs")]
+    pub(crate) fn enqueue_config_update(&mut self, ctx: &mut ModelContext<Self>) {
+        self.enqueue_git_update(
+            RepositoryUpdate {
+                config_updated: true,
+                ..Default::default()
+            },
+            ctx,
+        );
+    }
+
+    #[cfg(feature = "local_fs")]
+    pub(crate) fn gitignores(&self) -> Vec<Arc<Gitignore>> {
+        self.gitignores.clone()
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn enqueue_git_update(&mut self, update: RepositoryUpdate, ctx: &mut ModelContext<Self>) {
         let repository_handle = ctx.handle();
         let subscriber_ids = self.get_git_repository_subscriber_ids();
-        let update = RepositoryUpdate {
-            remote_ref_updated: true,
-            ..Default::default()
-        };
         self.task_queue.update(ctx, |queue, ctx| {
             for subscriber_id in subscriber_ids {
                 queue.enqueue_incremental_update(
@@ -540,6 +563,7 @@ impl Repository {
                     update.commit_updated = false;
                     update.index_lock_detected = false;
                     update.remote_ref_updated = false;
+                    update.config_updated = false;
                 }
                 (!update.is_empty()).then_some((subscriber_id, update))
             })
@@ -639,6 +663,7 @@ fn merge_repository_updates(acc: &mut RepositoryUpdate, incoming: &RepositoryUpd
     acc.commit_updated |= incoming.commit_updated;
     acc.index_lock_detected |= incoming.index_lock_detected;
     acc.remote_ref_updated |= incoming.remote_ref_updated;
+    acc.config_updated |= incoming.config_updated;
 }
 
 /// A generic debouncing layer for any RepositorySubscriber.

@@ -680,6 +680,81 @@ fn test_common_config_routes_to_repos_sharing_common_git_dir() {
     });
 }
 
+/// Waits for the next update with `config_updated`, ignoring others.
+async fn next_config_update(update_rx: &mut mpsc::UnboundedReceiver<RepositoryUpdate>) {
+    let timeout = futures::FutureExt::fuse(Timer::after(Duration::from_secs(5)));
+    futures::pin_mut!(timeout);
+    loop {
+        futures::select! {
+            update = update_rx.next().fuse() => {
+                let update = update.expect("update channel closed");
+                if update.config_updated {
+                    return;
+                }
+            }
+            _ = timeout => panic!("timed out waiting for a config_updated update"),
+        }
+    }
+}
+
+/// Git rewrites the shared config by renaming `config.lock` over it, which ends
+/// an inotify watch on the old file; every rewrite must still be reported.
+#[test]
+fn test_worktree_reports_every_shared_config_rewrite() {
+    VirtualFS::test("worktree_config_rewrites", |dirs, mut vfs| {
+        stub_git_repository(&mut vfs, "repo");
+        vfs.mkdir("repo/.git/refs");
+        vfs.mkdir("repo/.git/worktrees/wt");
+        vfs.mkdir("wt");
+        vfs.with_files(vec![Stub::FileWithContent(
+            "repo/.git/worktrees/wt/HEAD",
+            "ref: refs/heads/feature",
+        )]);
+
+        let worktree_path = dirs.tests().join("wt");
+        let external_git_dir = dirs.tests().join("repo/.git/worktrees/wt");
+        let config_path = dirs.tests().join("repo/.git/config");
+        let lock_path = dirs.tests().join("repo/.git/config.lock");
+
+        App::test((), |mut app| async move {
+            let watcher_handle = app.add_singleton_model(DirectoryWatcher::new);
+            let worktree_handle = watcher_handle
+                .update(&mut app, |watcher, ctx| {
+                    watcher.add_directory_with_git_dir(
+                        StandardizedPath::from_local_canonicalized(&worktree_path).unwrap(),
+                        Some(
+                            StandardizedPath::from_local_canonicalized(&external_git_dir).unwrap(),
+                        ),
+                        ctx,
+                    )
+                })
+                .unwrap();
+
+            let (scan_tx, mut scan_rx) = mpsc::unbounded::<()>();
+            let (update_tx, mut update_rx) = mpsc::unbounded::<RepositoryUpdate>();
+            let subscriber = TestSubscriber::new(scan_tx, update_tx, Arc::new(AtomicUsize::new(0)));
+            let start = worktree_handle.update(&mut app, |repo, ctx| {
+                repo.start_watching(
+                    RepositoryWatchMode::GitRepository,
+                    Box::new(subscriber),
+                    ctx,
+                )
+            });
+            start
+                .registration_future
+                .await
+                .expect("watch registration failed");
+            scan_rx.next().await.expect("initial scan");
+
+            for i in 0..3 {
+                fs::write(&lock_path, format!("[remote \"r{i}\"]\n")).unwrap();
+                fs::rename(&lock_path, &config_path).unwrap();
+                next_config_update(&mut update_rx).await;
+            }
+        });
+    });
+}
+
 #[test]
 fn test_commit_related_files_excluded_from_update_lists() {
     VirtualFS::test("commit_files_excluded", |dirs, mut vfs| {

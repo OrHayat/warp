@@ -465,7 +465,7 @@ fn write_git_credentials_file(credentials: &[GitCredential]) -> Result<()> {
 
 /// The directory `gh` reads its config from, in `gh`'s own precedence order. On Windows `gh`
 /// ignores `~/.config/gh` whenever `APPDATA` is set.
-fn gh_config_dir(home: &Path) -> PathBuf {
+pub(crate) fn gh_config_dir(home: &Path) -> PathBuf {
     resolve_gh_config_dir(home, cfg!(windows), |key| std::env::var_os(key))
 }
 

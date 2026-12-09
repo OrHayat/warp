@@ -68,7 +68,7 @@ use super::server_buffer_tracker::{PendingBufferRequestKind, ServerBufferTracker
 use super::{diff_state_proto, ripgrep_search};
 use crate::code::global_buffer_model::{GlobalBufferModel, GlobalBufferModelEvent};
 use crate::code_review::diff_state::{CommitChainMode, DiffMode, FileStatusInfo};
-use crate::code_review::git_repo_model::{GitRepoModels, GitRepoStatusModel};
+use crate::code_review::git_repo_model::{GitRepoModels, GitRepoStatusEvent, GitRepoStatusModel};
 use crate::code_review::github_repo_model::{GitHubRepoEvent, GitHubRepoModel};
 #[cfg(feature = "local_tty")]
 use crate::terminal::local_shell::LocalShellState;
@@ -3554,7 +3554,11 @@ impl ServerModel {
         };
 
         let path_for_sub = repo_path.clone();
-        ctx.subscribe_to_model(&handle, move |me, _, _event, ctx| {
+        ctx.subscribe_to_model(&handle, move |me, _, event, ctx| {
+            // Clients only need metadata; a config change alone leaves it unchanged.
+            if !matches!(event, GitRepoStatusEvent::MetadataChanged) {
+                return;
+            }
             let proto_metadata = {
                 let Some(handle) = me.git_status_models.get(&path_for_sub) else {
                     return;

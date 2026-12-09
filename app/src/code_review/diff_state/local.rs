@@ -1033,8 +1033,9 @@ impl LocalDiffStateModel {
         update: RepositoryUpdate,
         ctx: &mut ModelContext<Self>,
     ) -> bool {
-        // Refresh if there are file changes or if commit state has been updated
-        if update.is_empty() {
+        // Refresh if there are file changes or if commit state has been updated.
+        // A config-only update (remotes, push targets) changes no diff.
+        if update.is_empty_except_config() {
             return false;
         }
 
@@ -1046,6 +1047,7 @@ impl LocalDiffStateModel {
             commit_updated,
             index_lock_detected,
             remote_ref_updated,
+            config_updated: _,
         } = update;
 
         // When the code review pane is closed (metadata_refresh_enabled ==

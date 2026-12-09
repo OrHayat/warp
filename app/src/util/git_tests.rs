@@ -57,7 +57,7 @@ fn repository_info_from_gh_output_parses_host_from_url() {
 
 #[cfg(all(feature = "local_fs", unix))]
 #[tokio::test]
-async fn get_repository_info_returns_none_when_gh_cannot_resolve_github_repo() {
+async fn get_repository_info_reports_repo_without_github_remote() {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     let (_dir, repo) = init_repo().await;
@@ -79,11 +79,12 @@ async fn get_repository_info_returns_none_when_gh_cannot_resolve_github_repo() {
         std::env::var("PATH").unwrap_or_default()
     );
 
+    let err = super::get_repository_info(&repo, Some(&path_env))
+        .await
+        .unwrap_err();
     assert_eq!(
-        super::get_repository_info(&repo, Some(&path_env))
-            .await
-            .unwrap(),
-        None
+        err.downcast_ref::<super::GhUnavailable>(),
+        Some(&super::GhUnavailable::NotGitHub)
     );
 }
 
@@ -202,24 +203,56 @@ fn detects_no_pr_for_branch_errors() {
     assert!(!super::is_no_pr_for_branch_error("repository not found"));
 }
 
-#[cfg(feature = "local_fs")]
 #[test]
-fn detects_repository_lookup_not_applicable_errors() {
-    assert!(super::is_repository_lookup_not_applicable_error(
-        "gh command failed: none of the git remotes configured for this repository point to a known GitHub host"
-    ));
-    assert!(super::is_repository_lookup_not_applicable_error(
-        "gh command failed: no GitHub remotes"
-    ));
-    assert!(super::is_repository_lookup_not_applicable_error(
-        "gh command failed: not a GitHub repository"
-    ));
-    assert!(!super::is_repository_lookup_not_applicable_error(
-        "authentication required"
-    ));
-    assert!(!super::is_repository_lookup_not_applicable_error(
-        "repository not found"
-    ));
+fn classifies_gh_failures_that_retrying_cannot_fix() {
+    use super::{GhUnavailable, gh_unavailable};
+
+    let not_github = [
+        "gh command failed: none of the git remotes configured for this repository point to a known GitHub host. To tell gh about a new GitHub host, please use `gh auth login`",
+        "gh command failed: no git remotes found",
+        "gh command failed: none of the git remotes configured for this repository correspond to the GH_HOST environment variable. Try adding a matching remote or unsetting the variable",
+        "gh command failed: set the GH_HOST environment variable to specify which GitHub host to use",
+        "gh command failed: no GitHub remotes",
+        "gh command failed: not a GitHub repository",
+    ];
+    for message in not_github {
+        assert_eq!(
+            gh_unavailable(message),
+            Some(GhUnavailable::NotGitHub),
+            "{message}"
+        );
+    }
+    // Resolving the branch's push remote fails before the remotes are filtered.
+    assert_eq!(
+        gh_unavailable(
+            "gh command failed: could not resolve remote \"origin\": no matching remote found"
+        ),
+        Some(GhUnavailable::BranchNotOnGitHub)
+    );
+    assert_eq!(
+        gh_unavailable(
+            "gh command failed: could not resolve remote \"origin\": none of the git remotes configured for this repository point to a known GitHub host"
+        ),
+        Some(GhUnavailable::NotGitHub)
+    );
+    assert_eq!(
+        gh_unavailable(
+            "gh command failed: You are not logged in to any GitHub hosts. To log in, run: gh auth login"
+        ),
+        Some(GhUnavailable::NotLoggedIn)
+    );
+    assert_eq!(
+        gh_unavailable("gh command failed: could not find any host configurations"),
+        Some(GhUnavailable::NotLoggedIn)
+    );
+
+    for transient in [
+        "PR info fetch timed out",
+        "Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host",
+        "gh command failed: repository not found",
+    ] {
+        assert_eq!(gh_unavailable(transient), None, "{transient}");
+    }
 }
 
 #[tokio::test]
@@ -378,7 +411,7 @@ async fn get_pr_for_branch_returns_none_when_gh_finds_no_pr() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn get_pr_for_branch_returns_none_when_gh_cannot_resolve_github_repo() {
+async fn get_pr_for_branch_reports_repo_without_github_remote() {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
@@ -401,9 +434,10 @@ async fn get_pr_for_branch_returns_none_when_gh_cannot_resolve_github_repo() {
         std::env::var("PATH").unwrap_or_default()
     );
 
+    let err = get_pr_for_branch(&repo, Some(&path_env)).await.unwrap_err();
     assert_eq!(
-        get_pr_for_branch(&repo, Some(&path_env)).await.unwrap(),
-        None
+        err.downcast_ref::<super::GhUnavailable>(),
+        Some(&super::GhUnavailable::NotGitHub)
     );
 }
 #[test]

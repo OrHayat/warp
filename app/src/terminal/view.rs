@@ -362,7 +362,9 @@ use crate::code_review::context::{
 #[cfg(feature = "local_fs")]
 use crate::code_review::diff_state::LocalDiffStateModel;
 use crate::code_review::diff_state::{DiffMode, GitDeltaPreference};
-use crate::code_review::git_repo_model::{GitRepoModels, GitRepoStatusModel, GitStatusMetadata};
+use crate::code_review::git_repo_model::{
+    GitRepoModels, GitRepoStatusEvent, GitRepoStatusModel, GitStatusMetadata,
+};
 use crate::code_review::github_repo_model::GitHubRepoModel;
 use crate::code_review::telemetry_event::CodeReviewPaneEntrypoint;
 use crate::context_chips::ContextChipKind;
@@ -5402,8 +5404,10 @@ impl TerminalView {
                 // Wire the freshly-obtained per-repo `GitRepoStatusModel` handle
                 // (local or remote) into this view: subscribe for events, feed
                 // the prompt, store the handle, and sync the PR-info consumer slot.
-                ctx.subscribe_to_model(&handle, |me, _, _, ctx| {
-                    me.handle_git_repo_status_event(ctx);
+                ctx.subscribe_to_model(&handle, |me, _, event, ctx| {
+                    if matches!(event, GitRepoStatusEvent::MetadataChanged) {
+                        me.handle_git_repo_status_event(ctx);
+                    }
                 });
                 let weak_for_prompt = handle.downgrade();
                 self.git_repo_status = Some(handle);

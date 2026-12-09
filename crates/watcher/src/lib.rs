@@ -279,6 +279,38 @@ impl DebounceEventHandler for WatcherEventHandler {
     }
 }
 
+/// Records `path` as removed: a path created in the same window is dropped instead, and a moved
+/// path is removed under its source name.
+fn mark_removed(
+    path: &Path,
+    created: &mut HashSet<PathBuf>,
+    modified: &mut HashSet<PathBuf>,
+    update: &mut BulkFilesystemWatcherEvent,
+) {
+    if created.remove(path) {
+        return;
+    }
+    modified.remove(path);
+    update.deleted.insert(match update.moved.remove(path) {
+        Some(source) => source,
+        None => path.to_path_buf(),
+    });
+}
+
+/// Records a path renamed to somewhere unreported as removed, unless it was created in the same
+/// window: git's `index.lock`, renamed over the filtered `index`, stays reported as added, which
+/// is how lock-file consumers see staging operations.
+fn mark_moved_out(
+    path: &Path,
+    created: &mut HashSet<PathBuf>,
+    modified: &mut HashSet<PathBuf>,
+    update: &mut BulkFilesystemWatcherEvent,
+) {
+    if !created.contains(path) {
+        mark_removed(path, created, modified, update);
+    }
+}
+
 /// Dedupe and standardize the raw notifier events into a BulkFilesystemWatcherEvent.
 fn deduplicate_and_merge_raw_notifier_events(
     raw_fs_events: &[DebouncedEvent],
@@ -303,17 +335,7 @@ fn deduplicate_and_merge_raw_notifier_events(
             // If a path is modified / moved and then removed, we should only keep the remove event.
             EventKind::Remove(_) => {
                 for path in &fs_event.event.paths {
-                    if created.remove(path) {
-                        continue;
-                    }
-
-                    modified.remove(path);
-
-                    // If a path is modified, remove the source instead of the target name.
-                    update.deleted.insert(match update.moved.remove(path) {
-                        Some(source) => source,
-                        None => path.clone(),
-                    });
+                    mark_removed(path, &mut created, &mut modified, &mut update);
                 }
             }
 
@@ -365,13 +387,22 @@ fn deduplicate_and_merge_raw_notifier_events(
 
                 let (from, to) = match rename_mode {
                     RenameMode::From if !paths.is_empty() => {
-                        rename_from = Some(paths.first().expect("Checked above").clone());
+                        let from = paths.first().expect("Checked above").clone();
+                        if let Some(unpaired) = rename_from.replace(from) {
+                            mark_moved_out(&unpaired, &mut created, &mut modified, &mut update);
+                        }
                         break 'rename;
                     }
                     RenameMode::To if !paths.is_empty() && rename_from.is_some() => (
                         rename_from.take().expect("Checked above"),
                         paths.first().expect("Checked above").clone(),
                     ),
+                    // A rename whose source wasn't reported: moved in from an unwatched or
+                    // filtered path, like git renaming `config.lock` over `config`.
+                    RenameMode::To if !paths.is_empty() => {
+                        created.insert(paths.first().expect("Checked above").clone());
+                        break 'rename;
+                    }
                     RenameMode::Both if paths.len() > 1 => (
                         paths.first().expect("Checked above").clone(),
                         paths.get(1).expect("Checked above").clone(),
@@ -386,6 +417,11 @@ fn deduplicate_and_merge_raw_notifier_events(
             }
             _ => (),
         }
+    }
+
+    // A rename whose target wasn't reported moved the path out of view.
+    if let Some(unpaired) = rename_from.take() {
+        mark_moved_out(&unpaired, &mut created, &mut modified, &mut update);
     }
 
     // A path that is created and then modified within the debounce window should be considered "added".

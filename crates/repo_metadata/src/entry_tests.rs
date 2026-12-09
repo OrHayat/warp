@@ -17,7 +17,7 @@ fn test_git_path_filtering_allowlist() {
     use std::path::Path;
 
     use super::{
-        is_commit_related_git_file, is_common_git_config, is_index_lock_file,
+        is_commit_related_git_file, is_common_git_config, is_git_config_file, is_index_lock_file,
         is_remote_tracking_ref, is_tracking_state_git_file, should_ignore_git_path,
     };
 
@@ -160,6 +160,14 @@ fn test_git_path_filtering_allowlist() {
     assert!(!is_tracking_state_git_file(Path::new(
         "/repo/.git/refs/remotes/origin/main"
     )));
+
+    // Config files (remotes, branch push targets)
+    assert!(is_git_config_file(Path::new("/repo/.git/config")));
+    assert!(is_git_config_file(Path::new(
+        "/repo/.git/worktrees/wt/config.worktree"
+    )));
+    assert!(!is_git_config_file(Path::new("/repo/.git/HEAD")));
+    assert!(!is_git_config_file(Path::new("/repo/.git/config.lock")));
 
     // Common config
     assert!(is_common_git_config(Path::new("/repo/.git/config")));

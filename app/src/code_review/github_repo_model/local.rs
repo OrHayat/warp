@@ -7,17 +7,21 @@ use warpui::r#async::SpawnedFutureHandle;
 use warpui::{Entity, ModelContext, ModelHandle, SingletonEntity as _};
 
 use super::GitHubRepoEvent;
+use super::gh_config::GhConfigWatcher;
 use crate::code_review::git_repo_model::{GitRepoStatusEvent, GitRepoStatusModel};
 #[cfg(feature = "local_tty")]
 use crate::terminal::local_shell::LocalShellState;
 use crate::terminal::session_settings::{GithubPrPromptChipDefaultValidation, SessionSettings};
 use crate::util::git::{
-    PrInfo, RepositoryInfo, get_pr_for_branch, get_repository_info, is_gh_auth_error,
+    GhUnavailable, PrInfo, RepositoryInfo, get_pr_for_branch, get_repository_info,
     is_gh_missing_error,
 };
 
 const PR_INFO_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const GITHUB_INFO_PERIODIC_REFRESH: Duration = Duration::from_secs(60);
+/// How often a stopped model asks `gh` again anyway, for changes its watchers can't see
+/// (e.g. a submodule's config, a credential refreshed outside `gh`'s config directory).
+const STOPPED_RECHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const REPOSITORY_INFO_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Per-repository model that owns the GitHub-sourced metadata lifecycle for a
@@ -33,8 +37,11 @@ const REPOSITORY_INFO_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 ///     [`GitRepoStatusModel`] for `MetadataChanged` events,
 ///   - fetches `gh pr view` for the current branch on creation, on branch
 ///     change, and on a periodic timer,
-///   - fetches `gh repo view` on creation and re-checks it on the periodic
-///     timer (independent of the branch), and
+///   - fetches `gh repo view` on creation, retrying on the timer until it
+///     succeeds (independent of the branch),
+///   - stops polling when `gh` reports a [`GhUnavailable`] failure, and asks again when
+///     `.git/config` or `gh`'s config changes, on a manual refresh, every 15 minutes, and,
+///     for a branch that pushes off GitHub, when the branch changes, and
 ///   - emits [`GitHubRepoEvent`] when the cached PR or repository info moves.
 ///
 /// `repository_info` is intentionally NOT refreshed on branch change: the
@@ -67,8 +74,20 @@ pub struct LocalGitHubRepoModel {
     /// `Drop`. Used to avoid overlapping repository-info fetches.
     repository_info_abort_handle: Option<SpawnedFutureHandle>,
     /// Handle for the pending periodic-refresh tick. Aborted in `Drop` so
-    /// the timer doesn't outlive the model.
+    /// the timer doesn't outlive the model. `None` while there is nothing to poll.
     periodic_refresh_handle: Option<SpawnedFutureHandle>,
+    /// The delay `periodic_refresh_handle` was started with.
+    periodic_refresh_interval: Duration,
+    /// Repository info was fetched before a config change and is re-fetched until a fetch
+    /// after it succeeds.
+    repository_info_stale: bool,
+    /// Set when `gh` cannot serve this repo; no `gh` runs until a config change.
+    unavailable: Option<GhUnavailable>,
+    /// A branch whose push target `gh` cannot map to GitHub; no `gh pr view` for it.
+    pr_unavailable_branch: Option<String>,
+    /// Test-only: when set, fetches are recorded here instead of spawned.
+    #[cfg(test)]
+    launched: Option<Vec<&'static str>>,
 }
 
 impl Entity for LocalGitHubRepoModel {
@@ -79,11 +98,10 @@ impl LocalGitHubRepoModel {
     /// Create a new per-repo GitHub-info model.
     ///
     /// Subscribes to `git_status` for `MetadataChanged` events to track the
-    /// current branch. Seeds `branch` from the sibling's current metadata
-    /// (if any) and kicks off an initial PR fetch when the branch is known.
-    /// Also schedules a periodic refresh so a previously-suppressed default
-    /// chip can recover after the user installs/authenticates `gh`, and kicks
-    /// off the one-shot `gh repo view` fetch.
+    /// current branch, and to `.git/config` and `gh` config changes to re-check
+    /// after a stop. Seeds `branch` from the sibling's current metadata (if any),
+    /// kicks off the initial `gh repo view` and PR fetches, and schedules the
+    /// periodic refresh.
     pub(crate) fn new(
         repo_path: PathBuf,
         git_status: ModelHandle<GitRepoStatusModel>,
@@ -103,18 +121,15 @@ impl LocalGitHubRepoModel {
                     .as_ref(ctx)
                     .metadata(ctx)
                     .map(|m| m.current_branch_name.clone());
-                if new_branch != me.branch {
-                    me.branch = new_branch;
-                    if me.pr_info.take().is_some() {
-                        ctx.emit(GitHubRepoEvent::PrInfoChanged);
-                    }
-                    if let Some(handle) = me.refreshing_pr_info_abort_handle.take() {
-                        handle.abort();
-                    }
-                    me.refresh_pr_info(ctx);
-                }
+                me.set_branch(new_branch, ctx);
             }
+            GitRepoStatusEvent::ConfigChanged => me.on_config_changed(ctx),
         });
+        // `gh auth login`/`logout` rewrite `gh`'s config.
+        if ctx.has_singleton_model::<GhConfigWatcher>() {
+            let gh_config = GhConfigWatcher::handle(ctx);
+            ctx.subscribe_to_model(&gh_config, |me, _, _, ctx| me.recheck(ctx));
+        }
 
         let mut model = Self {
             repo_path,
@@ -125,35 +140,145 @@ impl LocalGitHubRepoModel {
             refreshing_pr_info_abort_handle: None,
             repository_info_abort_handle: None,
             periodic_refresh_handle: None,
+            periodic_refresh_interval: GITHUB_INFO_PERIODIC_REFRESH,
+            repository_info_stale: false,
+            unavailable: None,
+            pr_unavailable_branch: None,
+            #[cfg(test)]
+            launched: None,
         };
 
-        // Schedule periodic refresh of PR info and repository info.
-        // This is necessary to recover from transient `gh` command failures.
-        model.schedule_periodic_refresh(ctx);
-
         // Fetch repository info which is branch-independent.
-        model.refresh_repository_info(ctx);
+        model.fetch_repository_info(ctx);
 
         // Fetch PR info if the branch is known.
-        if model.branch.is_some() {
-            model.refresh_pr_info(ctx);
-        }
+        model.fetch_pr_info(ctx);
+
+        // Poll to pick up PR changes and recover from transient `gh` failures.
+        model.sync_periodic_refresh(ctx);
         model
     }
 
-    /// Schedules a periodic timer that refreshes PR info and repository info.
-    fn schedule_periodic_refresh(&mut self, ctx: &mut ModelContext<Self>) {
-        let handle = ctx.spawn(
-            async {
-                async_io::Timer::after(GITHUB_INFO_PERIODIC_REFRESH).await;
+    fn set_branch(&mut self, new_branch: Option<String>, ctx: &mut ModelContext<Self>) {
+        if new_branch == self.branch {
+            return;
+        }
+        self.branch = new_branch;
+        self.pr_unavailable_branch = None;
+        if self.pr_info.take().is_some() {
+            ctx.emit(GitHubRepoEvent::PrInfoChanged);
+        }
+        if let Some(handle) = self.refreshing_pr_info_abort_handle.take() {
+            handle.abort();
+        }
+        self.fetch_pr_info(ctx);
+        self.sync_periodic_refresh(ctx);
+    }
+
+    /// `.git/config` holds the remotes and branch push targets: a stopped model checks
+    /// everything again, a working one only re-fetches the repository's GitHub identity.
+    fn on_config_changed(&mut self, ctx: &mut ModelContext<Self>) {
+        if self.is_stopped() {
+            self.recheck(ctx);
+            return;
+        }
+        self.repository_info_stale = true;
+        if let Some(handle) = self.repository_info_abort_handle.take() {
+            handle.abort();
+        }
+        self.fetch_repository_info(ctx);
+        self.sync_periodic_refresh(ctx);
+    }
+
+    /// Re-checks everything once after `gh`'s config changed, on a manual refresh after a stop,
+    /// and periodically while stopped: remotes, branch push targets and `gh`'s known hosts.
+    fn recheck(&mut self, ctx: &mut ModelContext<Self>) {
+        self.unavailable = None;
+        self.pr_unavailable_branch = None;
+        self.repository_info_stale = true;
+        for handle in [
+            self.repository_info_abort_handle.take(),
+            self.refreshing_pr_info_abort_handle.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            handle.abort();
+        }
+        self.fetch_repository_info(ctx);
+        self.fetch_pr_info(ctx);
+        self.sync_periodic_refresh(ctx);
+    }
+
+    /// Whether a [`GhUnavailable`] answer stopped `gh` for the repo or the current branch.
+    fn is_stopped(&self) -> bool {
+        self.unavailable.is_some()
+            || (self.branch.is_some() && self.pr_unavailable_branch == self.branch)
+    }
+
+    fn can_fetch_pr(&self) -> bool {
+        self.unavailable.is_none()
+            && self.branch.is_some()
+            && self.pr_unavailable_branch != self.branch
+    }
+
+    /// PR state changes on GitHub without any local signal, so it is polled while it
+    /// can be fetched; repository info is retried only until it is known and current.
+    fn has_polling_work(&self) -> bool {
+        self.can_fetch_pr()
+            || (self.unavailable.is_none()
+                && (self.repository_info.is_none() || self.repository_info_stale))
+    }
+
+    /// Polls every minute while there is something to fetch, rechecks every 15 minutes while
+    /// stopped, and runs no timer otherwise.
+    fn sync_periodic_refresh(&mut self, ctx: &mut ModelContext<Self>) {
+        let interval = if self.has_polling_work() {
+            Some(GITHUB_INFO_PERIODIC_REFRESH)
+        } else if self.is_stopped() {
+            Some(STOPPED_RECHECK_INTERVAL)
+        } else {
+            None
+        };
+        if self.periodic_refresh_handle.is_some()
+            && Some(self.periodic_refresh_interval) == interval
+        {
+            return;
+        }
+        if let Some(handle) = self.periodic_refresh_handle.take() {
+            handle.abort();
+        }
+        let Some(interval) = interval else {
+            return;
+        };
+        self.periodic_refresh_interval = interval;
+        self.periodic_refresh_handle = Some(ctx.spawn(
+            async move {
+                async_io::Timer::after(interval).await;
             },
             |me, _, ctx| {
-                me.refresh_pr_info(ctx);
-                me.refresh_repository_info(ctx);
-                me.schedule_periodic_refresh(ctx);
+                me.periodic_refresh_handle = None;
+                me.on_timer(ctx);
             },
-        );
-        self.periodic_refresh_handle = Some(handle);
+        ));
+    }
+
+    /// Fetches what is still pending, or rechecks a model with nothing left to fetch because a
+    /// stop holds; a branch stop with repository info still pending keeps its branch stop.
+    fn on_timer(&mut self, ctx: &mut ModelContext<Self>) {
+        if self.has_polling_work() {
+            self.on_periodic_refresh(ctx);
+        } else {
+            self.recheck(ctx);
+        }
+    }
+
+    fn on_periodic_refresh(&mut self, ctx: &mut ModelContext<Self>) {
+        self.fetch_pr_info(ctx);
+        if self.repository_info.is_none() || self.repository_info_stale {
+            self.fetch_repository_info(ctx);
+        }
+        self.sync_periodic_refresh(ctx);
     }
 
     /// PR info for the current branch.
@@ -173,14 +298,41 @@ impl LocalGitHubRepoModel {
 
     /// Manually trigger a PR-info refresh. Called after `gh`/`gt` commands
     /// complete, since those don't touch `.git/` so the filesystem watcher won't
-    /// catch them.
+    /// catch them, and from Code Review's refresh. Runs `gh` even after a stop,
+    /// since the config watchers can miss the change that fixed it.
     pub fn refresh_pr_info(&mut self, ctx: &mut ModelContext<Self>) {
+        if self.is_stopped() {
+            self.recheck(ctx);
+        } else {
+            self.fetch_pr_info(ctx);
+        }
+    }
+
+    /// Manually trigger a repository-info refresh; like [`Self::refresh_pr_info`],
+    /// it runs `gh` even after a stop.
+    pub fn refresh_repository_info(&mut self, ctx: &mut ModelContext<Self>) {
+        if self.is_stopped() {
+            self.recheck(ctx);
+        } else {
+            self.fetch_repository_info(ctx);
+        }
+    }
+
+    fn fetch_pr_info(&mut self, ctx: &mut ModelContext<Self>) {
+        if !self.can_fetch_pr() {
+            return;
+        }
         let Some(branch) = self.branch.clone() else {
             return;
         };
         // Branch changes abort in-flight fetches, so any handle
         // here is already for the current branch.
         if self.refreshing_pr_info_abort_handle.is_some() {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(launched) = &mut self.launched {
+            launched.push("pr");
             return;
         }
         let repo_path = self.repo_path.clone();
@@ -217,12 +369,17 @@ impl LocalGitHubRepoModel {
     }
 
     /// Fetch repository info (`gh repo view`). Branch-independent: kicked off
-    /// on creation and re-checked by the periodic timer on each tick. Never
-    /// called from the branch-change path, so switching branches does not
-    /// trigger a `gh repo view`.
-    pub fn refresh_repository_info(&mut self, ctx: &mut ModelContext<Self>) {
+    /// on creation and after a config change, and retried by the periodic timer
+    /// until it succeeds. Never called from the branch-change path, so switching
+    /// branches does not trigger a `gh repo view`.
+    fn fetch_repository_info(&mut self, ctx: &mut ModelContext<Self>) {
         // Guard against overlapping fetches.
-        if self.repository_info_abort_handle.is_some() {
+        if self.unavailable.is_some() || self.repository_info_abort_handle.is_some() {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(launched) = &mut self.launched {
+            launched.push("repo");
             return;
         }
         let repo_path = self.repo_path.clone();
@@ -263,14 +420,43 @@ impl LocalGitHubRepoModel {
     ) {
         match result {
             Ok(repository_info) => {
-                if self.repository_info != repository_info {
-                    self.repository_info = repository_info;
-                    ctx.emit(GitHubRepoEvent::RepositoryInfoChanged);
+                self.repository_info_stale = false;
+                self.set_repository_info(repository_info, ctx);
+            }
+            Err(err) => match err.downcast_ref::<GhUnavailable>() {
+                Some(&unavailable) if unavailable != GhUnavailable::BranchNotOnGitHub => {
+                    if unavailable == GhUnavailable::NotLoggedIn {
+                        Self::suppress_github_pr_default(ctx);
+                    }
+                    self.stop(unavailable, ctx);
                 }
-            }
-            Err(err) => {
-                log::debug!("GitHubRepoModel: repository info load failed: {err}");
-            }
+                _ => log::debug!("GitHubRepoModel: repository info load failed: {err}"),
+            },
+        }
+        self.sync_periodic_refresh(ctx);
+    }
+
+    fn set_repository_info(
+        &mut self,
+        repository_info: Option<RepositoryInfo>,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        if self.repository_info != repository_info {
+            self.repository_info = repository_info;
+            ctx.emit(GitHubRepoEvent::RepositoryInfoChanged);
+        }
+    }
+
+    /// Stops all `gh` calls until [`Self::recheck`].
+    fn stop(&mut self, unavailable: GhUnavailable, ctx: &mut ModelContext<Self>) {
+        log::debug!("GitHubRepoModel: not running gh until config changes: {unavailable}");
+        self.unavailable = Some(unavailable);
+        // A logged-out gh says nothing about the repo, so the last known name/owner stays.
+        if unavailable == GhUnavailable::NotGitHub {
+            self.set_repository_info(None, ctx);
+        }
+        if self.pr_info.take().is_some() {
+            ctx.emit(GitHubRepoEvent::PrInfoChanged);
         }
     }
 
@@ -292,22 +478,41 @@ impl LocalGitHubRepoModel {
                     }
                 }
             }
-            Err(e) => {
-                let error_msg = e.to_string();
-                if is_gh_missing_error(&error_msg) || is_gh_auth_error(&error_msg) {
-                    log::info!(
-                        "GitHubRepoModel: suppressing default PR chip \
-                         due to deterministic gh setup error"
-                    );
+            Err(e) => match e.downcast_ref::<GhUnavailable>().copied() {
+                Some(GhUnavailable::BranchNotOnGitHub) => {
+                    if self.branch.as_deref() == Some(branch.as_str()) {
+                        self.pr_unavailable_branch = Some(branch);
+                    }
+                }
+                Some(GhUnavailable::NotGitHub) => {
+                    // gh works; this repo just has no GitHub remote.
+                    Self::maybe_validate_github_pr_default(ctx);
+                    self.stop(GhUnavailable::NotGitHub, ctx);
+                }
+                Some(GhUnavailable::NotLoggedIn) => {
+                    Self::suppress_github_pr_default(ctx);
+                    self.stop(GhUnavailable::NotLoggedIn, ctx);
+                }
+                // Installing gh leaves no file to watch, so this keeps polling.
+                None if is_gh_missing_error(&e.to_string()) => {
+                    Self::suppress_github_pr_default(ctx);
                     if self.pr_info.take().is_some() {
                         ctx.emit(GitHubRepoEvent::PrInfoChanged);
                     }
-                    Self::maybe_suppress_github_pr_default(ctx);
                 }
                 // On transient errors, keep existing PR info to avoid
                 // flashing the UI.
-            }
+                None => {}
+            },
         }
+        self.sync_periodic_refresh(ctx);
+    }
+
+    fn suppress_github_pr_default(ctx: &mut ModelContext<Self>) {
+        log::info!(
+            "GitHubRepoModel: suppressing default PR chip due to deterministic gh setup error"
+        );
+        Self::maybe_suppress_github_pr_default(ctx);
     }
 
     fn maybe_suppress_github_pr_default(ctx: &mut ModelContext<Self>) {
@@ -352,6 +557,11 @@ impl LocalGitHubRepoModel {
             refreshing_pr_info_abort_handle: None,
             repository_info_abort_handle: None,
             periodic_refresh_handle: None,
+            periodic_refresh_interval: GITHUB_INFO_PERIODIC_REFRESH,
+            repository_info_stale: false,
+            unavailable: None,
+            pr_unavailable_branch: None,
+            launched: Some(Vec::new()),
         }
     }
 

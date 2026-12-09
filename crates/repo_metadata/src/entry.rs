@@ -886,6 +886,19 @@ pub(crate) fn is_tracking_state_git_file(path: &Path) -> bool {
         )
 }
 
+/// Returns true for `.git/config` and `.git/config.worktree` (and their
+/// worktree equivalents): the files that hold remotes and branch push targets.
+pub(crate) fn is_git_config_file(path: &Path) -> bool {
+    let Some(suffix) = git_suffix_components(path) else {
+        return false;
+    };
+    suffix.len() == 1
+        && matches!(
+            suffix[0].as_os_str().to_str(),
+            Some("config" | "config.worktree")
+        )
+}
+
 /// Returns true for `.git/config` in the shared Git directory.
 pub(crate) fn is_common_git_config(path: &Path) -> bool {
     if extract_worktree_git_dir(path).is_some() {

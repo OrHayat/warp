@@ -2188,6 +2188,8 @@ pub(crate) fn initialize_app(
     }
 
     ctx.add_singleton_model(|_| GitRepoModels::new());
+    #[cfg(feature = "local_fs")]
+    ctx.add_singleton_model(code_review::github_repo_model::gh_config::GhConfigWatcher::new);
 
     ctx.add_singleton_model(|ctx| {
         ProjectManagementModel::new(persisted_projects, persistence_writer.sender(), ctx)

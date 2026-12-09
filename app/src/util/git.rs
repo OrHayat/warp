@@ -785,14 +785,7 @@ pub async fn get_repository_info(
     .await
     {
         Ok(stdout) => repository_info_from_gh_output(&stdout).map(Some),
-        Err(e) => {
-            let msg = e.to_string();
-            if is_repository_lookup_not_applicable_error(&msg) {
-                Ok(None)
-            } else {
-                Err(e)
-            }
-        }
+        Err(e) => Err(classify_gh_error(e)),
     }
 }
 
@@ -844,9 +837,9 @@ async fn run_gh_command(repo_path: &Path, args: &[&str], path_env: Option<&str>)
 }
 
 /// Looks up the PR for the current branch via `gh pr view`.
-/// Returns `Ok(None)` when the repo context is not eligible for a PR lookup or
-/// there is simply no PR for this branch. Returns `Err` for real failures
-/// (auth, network, gh not installed).
+/// Returns `Ok(None)` outside a work tree, on a detached HEAD, or when the
+/// branch has no PR. Returns `Err` for failures, carrying a [`GhUnavailable`]
+/// when retrying cannot help.
 #[cfg(feature = "local_fs")]
 pub async fn get_pr_for_branch(repo_path: &Path, path_env: Option<&str>) -> Result<Option<PrInfo>> {
     if run_git_command(repo_path, &["rev-parse", "--is-inside-work-tree"])
@@ -903,14 +896,8 @@ pub async fn get_pr_for_branch(repo_path: &Path, path_env: Option<&str>) -> Resu
                 base_branch,
             }))
         }
-        Err(e) => {
-            let msg = e.to_string();
-            if is_pr_lookup_not_applicable_error(&msg) {
-                Ok(None)
-            } else {
-                Err(e)
-            }
-        }
+        Err(e) if is_no_pr_for_branch_error(&e.to_string()) => Ok(None),
+        Err(e) => Err(classify_gh_error(e)),
     }
 }
 
@@ -929,29 +916,56 @@ fn is_no_pr_for_branch_error(error_msg: &str) -> bool {
         || lower.contains("no open pull requests found for branch")
 }
 
-#[cfg(feature = "local_fs")]
-fn is_pr_lookup_not_applicable_error(error_msg: &str) -> bool {
-    let lower = error_msg.to_lowercase();
-    is_no_pr_for_branch_error(error_msg)
-        || lower.contains(
-            "none of the git remotes configured for this repository point to a known github host",
-        )
-        || lower.contains("no github remotes")
-        || lower.contains("not a github repository")
-        || lower.contains("could not determine base repo")
+/// A `gh` failure that repeats until the repo's git config, `gh`'s config or the
+/// branch changes, so retrying it on a timer cannot help.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum GhUnavailable {
+    /// None of the repo's remotes is on a host `gh` knows.
+    #[error("no git remote points to a GitHub host gh knows")]
+    NotGitHub,
+    /// `gh` has no usable login.
+    #[error("gh is not logged in")]
+    NotLoggedIn,
+    /// The branch pushes to a remote `gh` cannot map to a GitHub repository.
+    #[error("the branch does not push to a GitHub remote")]
+    BranchNotOnGitHub,
 }
 
-/// Classifies `gh repo view` failures that authoritatively mean the current
-/// repository has no GitHub repository info, rather than a transient fetch
-/// failure.
-#[cfg(feature = "local_fs")]
-fn is_repository_lookup_not_applicable_error(error_msg: &str) -> bool {
+/// Classifies `gh` error output; messages are from gh's remote resolver and PR
+/// head-ref lookup. The not-GitHub message itself mentions `gh auth login`, so it
+/// is checked before the login errors.
+pub fn gh_unavailable(error_msg: &str) -> Option<GhUnavailable> {
     let lower = error_msg.to_lowercase();
-    lower.contains(
+    let not_github = [
         "none of the git remotes configured for this repository point to a known github host",
-    ) || lower.contains("no github remotes")
-        || lower.contains("not a github repository")
-        || lower.contains("could not determine base repo")
+        "none of the git remotes configured for this repository correspond to the",
+        "set the gh_host environment variable to specify which github host to use",
+        "no git remotes found",
+        "no github remotes",
+        "not a github repository",
+    ];
+    if not_github.iter().any(|message| lower.contains(message)) {
+        Some(GhUnavailable::NotGitHub)
+    } else if lower.contains("could not resolve remote")
+        || lower.contains("could not parse remote url")
+    {
+        Some(GhUnavailable::BranchNotOnGitHub)
+    } else if is_gh_auth_error(error_msg)
+        || lower.contains("could not find any host configurations")
+    {
+        Some(GhUnavailable::NotLoggedIn)
+    } else {
+        None
+    }
+}
+
+/// Wraps a [`GhUnavailable`] failure so callers can tell it from a transient one.
+#[cfg(feature = "local_fs")]
+fn classify_gh_error(error: anyhow::Error) -> anyhow::Error {
+    match gh_unavailable(&error.to_string()) {
+        Some(unavailable) => anyhow::Error::new(unavailable).context(error.to_string()),
+        None => error,
+    }
 }
 
 /// Heuristic check for `gh` CLI authentication errors in an error message.

@@ -29,6 +29,8 @@ pub struct GitStatusMetadata {
 pub enum GitRepoStatusEvent {
     /// Emitted whenever the metadata changes (branch name, diff stats, etc.).
     MetadataChanged,
+    /// Emitted when `.git/config` changes (remotes, branch push targets).
+    ConfigChanged,
 }
 
 // ── Unified GitRepoStatusModel (local or remote backend) ────────────────────
@@ -57,6 +59,7 @@ impl GitRepoStatusModel {
     fn forward_event(&mut self, event: &GitRepoStatusEvent, ctx: &mut ModelContext<Self>) {
         match event {
             GitRepoStatusEvent::MetadataChanged => ctx.emit(GitRepoStatusEvent::MetadataChanged),
+            GitRepoStatusEvent::ConfigChanged => ctx.emit(GitRepoStatusEvent::ConfigChanged),
         }
     }
 

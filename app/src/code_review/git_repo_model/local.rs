@@ -81,7 +81,10 @@ impl LocalGitRepoStatusModel {
             let throttled_tx_clone = throttled_tx;
             ctx.spawn_stream_local(
                 repository_update_rx,
-                move |_me, update: RepositoryUpdate, _ctx| {
+                move |_me, update: RepositoryUpdate, ctx| {
+                    if update.config_updated {
+                        ctx.emit(GitRepoStatusEvent::ConfigChanged);
+                    }
                     if Self::should_refresh_metadata(&update) {
                         let _ = throttled_tx_clone.try_send(());
                     }
@@ -320,13 +323,20 @@ impl RepositorySubscriber for GitStatusRepositorySubscriber {
         _ctx: &mut ModelContext<Repository>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
         let tx = self.repository_update_tx.clone();
-        let update = update.clone();
+        let mut update = update.clone();
         let index_lock_path = repository.git_dir().join("index.lock");
         Box::pin(async move {
             // Suppress commit_updated events while the git index is locked to
             // avoid reacting to stale intermediate state during git operations.
+            // A config change in the same batch is not index state, so it still goes out alone.
             if update.commit_updated && async_fs::metadata(&index_lock_path).await.is_ok() {
-                return;
+                if !update.config_updated {
+                    return;
+                }
+                update = RepositoryUpdate {
+                    config_updated: true,
+                    ..Default::default()
+                };
             }
             let _ = tx.send(update).await;
         })

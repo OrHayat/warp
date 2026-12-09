@@ -21,7 +21,7 @@ cfg_if::cfg_if! {
         use crate::entry::{
             extract_worktree_git_dir, is_commit_related_git_file, is_git_internal_path,
             is_common_git_config, is_index_lock_file, is_remote_tracking_ref,
-            is_shared_git_ref, is_tracking_state_git_file,
+            is_git_config_file, is_shared_git_ref, is_tracking_state_git_file,
         };
         /// Duration between filesystem watch events in milliseconds
         const FILESYSTEM_WATCHER_DEBOUNCE_MILLI_SECS: u64 = 500;
@@ -496,9 +496,10 @@ impl DirectoryWatcher {
         let is_lock = is_index_lock_file(path);
         let is_remote_ref = is_remote_tracking_ref(path);
         let is_tracking_state = is_tracking_state_git_file(path);
+        let is_config = is_git_config_file(path);
 
         for repo_handle in &affected {
-            if is_commit || is_lock || is_remote_ref {
+            if is_commit || is_lock || is_remote_ref || is_config {
                 let repo_update = repo_updates.entry(repo_handle.clone()).or_default();
                 if is_commit {
                     repo_update.commit_updated = true;
@@ -509,6 +510,9 @@ impl DirectoryWatcher {
                 if is_remote_ref {
                     repo_update.remote_ref_updated = true;
                 }
+                if is_config {
+                    repo_update.config_updated = true;
+                }
             }
             if is_tracking_state {
                 repos_to_refresh_tracked_remote_ref.insert(repo_handle.clone());
@@ -517,11 +521,65 @@ impl DirectoryWatcher {
 
         if !affected.is_empty() {
             log::debug!(
-                "[GIT_EVENT_ROUTING] dispatched path={} commit_updated={is_commit} remote_ref_updated={is_remote_ref} index_lock={is_lock} tracking_state={is_tracking_state} to {} repo(s)",
+                "[GIT_EVENT_ROUTING] dispatched path={} commit_updated={is_commit} remote_ref_updated={is_remote_ref} index_lock={is_lock} tracking_state={is_tracking_state} config={is_config} to {} repo(s)",
                 path.display(),
                 affected.len()
             );
         }
+    }
+
+    /// Re-registers a worktree's single-file watch on the shared `.git/config`
+    /// after git replaced it by rename. inotify watches follow the inode, so the
+    /// watch dies with the old file; the change is reported only once the new
+    /// watch is in place, so nothing written in between goes unseen.
+    #[cfg(feature = "local_fs")]
+    fn rearm_single_file_git_watch(
+        &mut self,
+        path: &Path,
+        ctx: &mut ModelContext<Self>,
+    ) -> Vec<ModelHandle<Repository>> {
+        if !is_common_git_config(path) {
+            return Vec::new();
+        }
+        let event_path = StandardizedPath::from_local_absolute_unchecked(path);
+        let repos: Vec<ModelHandle<Repository>> = self
+            .directories
+            .values()
+            .filter(|repo| {
+                repo.read(ctx, |repo, _| {
+                    repo.has_git_repository_subscribers()
+                        && repo.git_watch_paths().contains(&event_path)
+                })
+            })
+            .cloned()
+            .collect();
+        let (Some(first), Some(watcher)) = (repos.first(), self.watcher.clone()) else {
+            return Vec::new();
+        };
+        let gitignores = first.read(ctx, |repo, _| repo.gitignores());
+        let local_path = path.to_path_buf();
+        let unregister = watcher.update(ctx, |watcher, _| watcher.unregister_path(&local_path));
+        let register = self.start_watching_directory(&event_path, gitignores, ctx);
+        let rearmed = repos.clone();
+        ctx.spawn(
+            async move {
+                // The old watch may already be gone, so its removal is allowed to fail.
+                let _ = unregister.await;
+                register.await
+            },
+            move |_, result, ctx| {
+                if let Err(err) = result {
+                    log::warn!("Failed to re-watch {}: {err}", local_path.display());
+                }
+                for repo in repos {
+                    repo.update(ctx, |repo, ctx| {
+                        repo.enqueue_config_update(ctx);
+                        repo.refresh_tracked_remote_ref(true, ctx);
+                    });
+                }
+            },
+        );
+        rearmed
     }
 
     /// Handles filesystem watcher events.
@@ -587,12 +645,22 @@ impl DirectoryWatcher {
         for path in &event.deleted {
             // Check if this is a .git/ internal event.
             if is_git_internal_path(path) {
+                // Re-arming reports the change to the worktrees watching this config as a single
+                // file once their new watch is in place; the main checkout, which watches the
+                // whole git dir, gets it here.
+                let rearmed = self.rearm_single_file_git_watch(path, ctx);
                 self.record_git_internal_path_update(
                     path,
                     &mut repo_updates,
                     &mut repos_to_refresh_tracked_remote_ref,
                     ctx,
                 );
+                for repo in &rearmed {
+                    if let Some(repo_update) = repo_updates.get_mut(repo) {
+                        repo_update.config_updated = false;
+                    }
+                    repos_to_refresh_tracked_remote_ref.remove(repo);
+                }
             } else {
                 // Attribute by the absolute (non-canonicalized) path. Deleted files can't be
                 // canonicalized anyway, and resolving symlinks would route the event to the
@@ -738,11 +806,19 @@ pub struct RepositoryUpdate {
 
     /// Whether the tracked upstream ref changed or the current tracked remote ref was updated.
     pub remote_ref_updated: bool,
+
+    /// Whether `.git/config` or `.git/config.worktree` changed (remotes, branch push targets).
+    pub config_updated: bool,
 }
 
 impl RepositoryUpdate {
     /// Returns true if this update contains no changes.
     pub fn is_empty(&self) -> bool {
+        self.is_empty_except_config() && !self.config_updated
+    }
+
+    /// Returns true if nothing but `.git/config` changed, which leaves files and the index alone.
+    pub fn is_empty_except_config(&self) -> bool {
         self.added.is_empty()
             && self.modified.is_empty()
             && self.deleted.is_empty()
