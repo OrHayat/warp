@@ -45,6 +45,7 @@ use crate::context_chips::git_branch_on_click::{
     GitBranchOnClickValue, is_plausible_new_branch_name,
 };
 use crate::context_chips::node_version_popup::{NodeVersionPopupEvent, NodeVersionPopupView};
+use crate::context_chips::prompt_type::PromptType;
 use crate::context_chips::spacing;
 use crate::settings::{AISettings, AISettingsChangedEvent};
 use crate::settings_view::keybindings::{KeybindingChangedEvent, KeybindingChangedNotifier};
@@ -362,6 +363,7 @@ pub struct DisplayChip {
     code_review_keybinding: Option<String>,
     /// The terminal view this chip belongs to, used to check CLI agent session state.
     terminal_view_id: EntityId,
+    prompt: ModelHandle<PromptType>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -699,6 +701,8 @@ pub struct DisplayChipConfig {
     pub agent_view_controller: ModelHandle<AgentViewController>,
     /// Optional because `DisplayChip` sometimes should be disabled, depending on if it is in an ambient agent view.
     pub ambient_agent_view_model: Option<ModelHandle<AmbientAgentViewModel>>,
+    /// The prompt the chip belongs to; asked for the branch list when a branch menu opens.
+    pub prompt: ModelHandle<PromptType>,
 }
 
 #[derive(Debug, Clone)]
@@ -1173,6 +1177,7 @@ impl DisplayChip {
             ambient_agent_view_model: config.ambient_agent_view_model,
             code_review_keybinding,
             terminal_view_id: config.terminal_view_id,
+            prompt: config.prompt,
         }
     }
 
@@ -1207,8 +1212,33 @@ impl DisplayChip {
         &self.display_chip_kind
     }
 
-    pub(crate) fn on_click_values(&self) -> &[String] {
-        &self.on_click_values
+    fn load_on_click_values(&self, ctx: &mut ViewContext<Self>) {
+        let chip_kind = self.chip_kind.clone();
+        self.prompt.update(ctx, |prompt, ctx| {
+            prompt.load_on_click_values(&chip_kind, ctx);
+        });
+    }
+
+    /// Updates the branch menu in place, so new values don't close an open menu.
+    pub fn set_on_click_values(&mut self, values: &[String], ctx: &mut ViewContext<Self>) {
+        if self.on_click_values == values {
+            return;
+        }
+        self.on_click_values = values.to_vec();
+        if let DisplayChipKind::GitBranch { menu_open, menu }
+        | DisplayChipKind::GitBranchStatus {
+            menu_open, menu, ..
+        } = &self.display_chip_kind
+        {
+            if *menu_open && values.is_empty() {
+                // Keep showing the old list until the reload lands.
+                self.load_on_click_values(ctx);
+            } else {
+                let items = values.iter().cloned().map(GitBranch).collect::<Vec<_>>();
+                menu.update(ctx, |menu, ctx| menu.update_menu_items(items, ctx));
+            }
+        }
+        ctx.notify();
     }
 
     pub fn close_git_branch_menu(&mut self, ctx: &mut ViewContext<Self>) {
@@ -2183,6 +2213,7 @@ impl TypedActionView for DisplayChip {
                         let is_menu_open = *menu_open;
                         if is_menu_open {
                             ctx.focus(menu);
+                            self.load_on_click_values(ctx);
                         } else {
                             menu.update(ctx, |menu, _| {
                                 menu.reset_selected_index();

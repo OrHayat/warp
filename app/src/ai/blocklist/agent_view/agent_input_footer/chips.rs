@@ -19,9 +19,7 @@ impl AgentInputFooter {
             || new_chips.iter().enumerate().any(|(i, chip_result)| {
                 let existing_chip = &existing_chips[i];
                 existing_chip.read(ctx, |chip, _| {
-                    chip.value() != chip_result.value()
-                        || chip.chip_kind() != chip_result.kind()
-                        || chip.on_click_values() != chip_result.on_click_values()
+                    chip.value() != chip_result.value() || chip.chip_kind() != chip_result.kind()
                 })
             })
     }
@@ -87,11 +85,13 @@ impl AgentInputFooter {
 
     fn update_existing_display_chips(
         display_chips: &[ViewHandle<DisplayChip>],
+        new_chips: &[ChipResult],
         git_line_changes_info: Option<GitLineChanges>,
         ctx: &mut ViewContext<Self>,
     ) {
-        for chip_view in display_chips {
+        for (chip_view, chip_result) in display_chips.iter().zip(new_chips) {
             chip_view.update(ctx, |chip, ctx| {
+                chip.set_on_click_values(chip_result.on_click_values(), ctx);
                 chip.maybe_set_git_line_changes_info(git_line_changes_info.clone());
                 ctx.notify();
             });
@@ -147,6 +147,7 @@ impl AgentInputFooter {
         } else {
             Self::update_existing_display_chips(
                 &self.left_display_chips,
+                &new_left_chips,
                 git_line_changes_info.clone(),
                 ctx,
             );
@@ -158,6 +159,7 @@ impl AgentInputFooter {
         } else {
             Self::update_existing_display_chips(
                 &self.right_display_chips,
+                &new_right_chips,
                 git_line_changes_info.clone(),
                 ctx,
             );
@@ -179,6 +181,7 @@ impl AgentInputFooter {
         } else {
             Self::update_existing_display_chips(
                 &self.cli_display_chips,
+                &new_cli_chips,
                 git_line_changes_info,
                 ctx,
             );

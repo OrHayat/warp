@@ -14,7 +14,7 @@ use warp_core::command::ExitCode;
 use warp_features::FeatureFlag;
 use warp_server_auth::auth_state::AuthStateProvider;
 use warp_terminal::shell::Shell;
-use warpui::{App, SingletonEntity};
+use warpui::{App, ModelHandle, SingletonEntity};
 use warpui_extras::user_preferences;
 
 use super::{ActiveChipSurfaces, ChipUpdateStatus, CurrentPrompt, PromptContext};
@@ -389,56 +389,63 @@ fn test_invalidating_command_count_unaffected_for_chips_without_invalidate_on_co
     });
 }
 
+/// A prompt with one chip in a bootstrapped session whose commands are recorded.
+fn prompt_with_recording_executor(
+    app: &mut App,
+    chip_kind: ContextChipKind,
+    session_id: SessionId,
+) -> (ModelHandle<CurrentPrompt>, Arc<RecordingCommandExecutor>) {
+    app.add_singleton_model(move |_| {
+        Prompt::mock_with([chip_kind], false, WarpPromptSeparator::None)
+    });
+    app.add_singleton_model(SessionSettings::new_with_defaults);
+    app.add_singleton_model(|_| History::new(vec![]));
+    app.add_singleton_model(|_ctx| {
+        settings::PublicPreferences::new(
+            Box::<user_preferences::in_memory::InMemoryPreferences>::default(),
+        )
+    });
+    app.add_singleton_model(|_| {
+        settings::PrivatePreferences::new(
+            Box::<user_preferences::in_memory::InMemoryPreferences>::default(),
+        )
+    });
+    app.add_singleton_model(|_| ServerApiProvider::new_for_test());
+    app.add_singleton_model(|_| AuthStateProvider::new_for_test());
+    app.add_singleton_model(AppTelemetryContextProvider::new_context_provider);
+    app.add_singleton_model(AuthManager::new_for_test);
+
+    // Register required singleton models to fix the singleton model error
+    app.add_singleton_model(|_| settings::manager::SettingsManager::default());
+    crate::settings::InputSettings::register(app);
+    app.update(crate::settings::AISettings::register_and_subscribe_to_events);
+    app.add_singleton_model(crate::workspaces::user_workspaces::UserWorkspaces::default_mock);
+    #[cfg(windows)]
+    app.add_singleton_model(SystemInfo::new);
+
+    let executor = Arc::new(RecordingCommandExecutor::default());
+
+    let sessions = app.add_model(|ctx| {
+        let mut sessions = Sessions::new_for_test().with_command_executor(executor.clone());
+        sessions.initialize_bootstrapped_session(
+            SessionInfo::new_for_test().with_id(session_id),
+            "test command".to_string(),
+            vec![],
+            None,
+            ctx,
+        );
+        sessions
+    });
+    let current_prompt = app.add_model(move |ctx| CurrentPrompt::new(sessions, ctx));
+    (current_prompt, executor)
+}
+
 #[test]
 fn test_disabling_chips() {
     App::test((), |mut app| async move {
         let session_id = SessionId::from(123);
-        app.add_singleton_model(|_| {
-            Prompt::mock_with(
-                [ContextChipKind::ShellGitBranch],
-                false,
-                WarpPromptSeparator::None,
-            )
-        });
-        app.add_singleton_model(SessionSettings::new_with_defaults);
-        app.add_singleton_model(|_| History::new(vec![]));
-        app.add_singleton_model(|_ctx| {
-            settings::PublicPreferences::new(
-                Box::<user_preferences::in_memory::InMemoryPreferences>::default(),
-            )
-        });
-        app.add_singleton_model(|_| {
-            settings::PrivatePreferences::new(
-                Box::<user_preferences::in_memory::InMemoryPreferences>::default(),
-            )
-        });
-        app.add_singleton_model(|_| ServerApiProvider::new_for_test());
-        app.add_singleton_model(|_| AuthStateProvider::new_for_test());
-        app.add_singleton_model(AppTelemetryContextProvider::new_context_provider);
-        app.add_singleton_model(AuthManager::new_for_test);
-
-        // Register required singleton models to fix the singleton model error
-        app.add_singleton_model(|_| settings::manager::SettingsManager::default());
-        crate::settings::InputSettings::register(&mut app);
-        app.update(crate::settings::AISettings::register_and_subscribe_to_events);
-        app.add_singleton_model(crate::workspaces::user_workspaces::UserWorkspaces::default_mock);
-        #[cfg(windows)]
-        app.add_singleton_model(SystemInfo::new);
-
-        let executor = Arc::new(RecordingCommandExecutor::default());
-
-        let sessions = app.add_model(|ctx| {
-            let mut sessions = Sessions::new_for_test().with_command_executor(executor.clone());
-            sessions.initialize_bootstrapped_session(
-                SessionInfo::new_for_test().with_id(session_id),
-                "test command".to_string(),
-                vec![],
-                None,
-                ctx,
-            );
-            sessions
-        });
-        let current_prompt = app.add_model(move |ctx| CurrentPrompt::new(sessions, ctx));
+        let (current_prompt, executor) =
+            prompt_with_recording_executor(&mut app, ContextChipKind::GitBranchStatus, session_id);
 
         // Context chips can only be disabled in Classic mode.
         app.update(|ctx| {
@@ -502,6 +509,63 @@ fn test_disabling_chips() {
             .await;
 
         assert!(!executor.commands.lock().is_empty());
+    });
+}
+
+#[test]
+fn test_branch_list_runs_only_when_its_menu_opens() {
+    App::test((), |mut app| async move {
+        let session_id = SessionId::from(789);
+        let branch_chip = ContextChipKind::ShellGitBranch;
+        let (current_prompt, executor) =
+            prompt_with_recording_executor(&mut app, branch_chip.clone(), session_id);
+        let context_in = |dir: &str| PromptContext {
+            active_block_metadata: BlockMetadata::new(Some(session_id), Some(dir.to_string())),
+            environment: Environment::default(),
+        };
+        executor.clear();
+
+        current_prompt
+            .update(&mut app, |current_prompt, ctx| {
+                current_prompt.latest_context = Some(context_in("/tmp/repo"));
+                current_prompt.update_states_with_new_context(ctx);
+                current_prompt.await_generators(ctx)
+            })
+            .await;
+        assert!(executor.commands.lock().is_empty());
+
+        current_prompt
+            .update(&mut app, |current_prompt, ctx| {
+                current_prompt.load_on_click_values(&branch_chip, ctx);
+                current_prompt.await_generators(ctx)
+            })
+            .await;
+        assert_eq!(executor.commands.lock().len(), 1);
+        current_prompt.read(&app, |current_prompt, _| {
+            assert!(
+                current_prompt.states[&branch_chip]
+                    .last_on_click_values
+                    .is_some()
+            );
+        });
+
+        // A prompt in another directory drops the list instead of reloading it.
+        executor.clear();
+        current_prompt
+            .update(&mut app, |current_prompt, ctx| {
+                current_prompt.latest_context = Some(context_in("/tmp/other-repo"));
+                current_prompt.update_states_with_new_context(ctx);
+                current_prompt.await_generators(ctx)
+            })
+            .await;
+        assert!(executor.commands.lock().is_empty());
+        current_prompt.read(&app, |current_prompt, _| {
+            assert!(
+                current_prompt.states[&branch_chip]
+                    .last_on_click_values
+                    .is_none()
+            );
+        });
     });
 }
 

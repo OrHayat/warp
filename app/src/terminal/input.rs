@@ -2865,6 +2865,7 @@ impl Input {
             agent_view_controller: agent_view_controller.clone(),
             // Wired post-construction via `attach_ambient_agent_view_model` (single wiring point).
             ambient_agent_view_model: None,
+            prompt: current_prompt.clone(),
         };
 
         let prompt_view = ctx.add_typed_action_view(|ctx| {

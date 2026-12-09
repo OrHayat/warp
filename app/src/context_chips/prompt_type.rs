@@ -94,6 +94,15 @@ impl PromptType {
         }
     }
 
+    /// Loads the on-click values of a chip, e.g. when its menu opens. Static prompts have none.
+    pub fn load_on_click_values(&self, chip_kind: &ContextChipKind, ctx: &mut ModelContext<Self>) {
+        if let Self::Dynamic { prompt } = self {
+            prompt.update(ctx, |prompt, ctx| {
+                prompt.load_on_click_values(chip_kind, ctx)
+            });
+        }
+    }
+
     pub fn prompt_as_string(&self, ctx: &AppContext) -> String {
         match self {
             Self::Dynamic { prompt } => prompt.as_ref(ctx).prompt_as_string(ctx),

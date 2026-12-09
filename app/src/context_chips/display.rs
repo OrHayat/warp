@@ -176,7 +176,6 @@ impl PromptDisplay {
                 existing_chip.read(ctx, |chip, _| {
                     chip.value() != chip_result.value.as_ref()
                         || chip.chip_kind() != &chip_result.kind
-                        || chip.on_click_values() != chip_result.on_click_values.as_slice()
                 })
             })
     }
@@ -188,6 +187,12 @@ impl PromptDisplay {
 
         if should_update {
             self.reset_chips(&new_chips, ctx);
+        } else {
+            for (chip, chip_result) in self.display_chips.iter().zip(&new_chips) {
+                chip.update(ctx, |chip, ctx| {
+                    chip.set_on_click_values(&chip_result.on_click_values, ctx);
+                });
+            }
         }
         ctx.notify();
     }
@@ -230,6 +235,7 @@ impl PromptDisplay {
                         is_shared_session_viewer,
                         agent_view_controller: self.agent_view_controller.clone(),
                         ambient_agent_view_model: None,
+                        prompt: self.prompt.clone(),
                     },
                 );
                 chip.maybe_set_git_line_changes_info(git_line_changes_info.clone());

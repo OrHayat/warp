@@ -862,22 +862,33 @@ impl CurrentPrompt {
             }
         }
 
-        if let Some(on_click_gen) = on_click_generator {
-            self.refresh_on_click_values(chip_kind, on_click_gen, ctx);
+        // The on-click values are loaded when the chip's menu opens, not on every prompt.
+        if on_click_generator.is_some() {
+            self.clear_on_click_values(chip_kind);
         }
     }
 
-    /// Re-run the branch-list (on-click) generator for a git branch chip so
-    /// its branch-switcher dropdown stays in sync with the repository.
-    fn refresh_git_branch_dropdown(
+    /// Runs the chip's on-click generator, e.g. the branch list for a git branch chip's menu.
+    pub fn load_on_click_values(
         &mut self,
-        chip_kind: ContextChipKind,
+        chip_kind: &ContextChipKind,
         ctx: &mut ModelContext<Self>,
     ) {
         if let Some(chip) = chip_kind.to_chip()
             && let Some(on_click_gen) = chip.on_click_generator().cloned()
         {
-            self.refresh_on_click_values(&chip_kind, on_click_gen, ctx);
+            self.refresh_on_click_values(chip_kind, on_click_gen, ctx);
+        }
+    }
+
+    /// Drops on-click values that may be stale; an open menu reloads them.
+    fn clear_on_click_values(&mut self, chip_kind: &ContextChipKind) {
+        if self
+            .states
+            .get(chip_kind)
+            .is_some_and(|state| state.last_on_click_values.is_some())
+        {
+            self.update_on_click_value(chip_kind, None);
         }
     }
 
@@ -1603,8 +1614,7 @@ impl CurrentPrompt {
             .cloned();
         if current_branch.as_ref() != Some(&new_branch) {
             self.update_chip_value(&ContextChipKind::ShellGitBranch, Some(new_branch));
-            // Refresh the branch dropdown so it stays in sync.
-            self.refresh_git_branch_dropdown(ContextChipKind::ShellGitBranch, ctx);
+            self.clear_on_click_values(&ContextChipKind::ShellGitBranch);
         }
 
         let new_branch_status = ChipValue::GitBranchStatus(metadata.branch_tracking_status.clone());
@@ -1612,8 +1622,8 @@ impl CurrentPrompt {
             .latest_chip_value(&ContextChipKind::GitBranchStatus)
             .cloned();
         if current_branch_status.as_ref() != Some(&new_branch_status) {
-            // Only a branch change affects the dropdown's branch list;
-            // ahead/behind count updates don't warrant re-running it.
+            // Only a branch change makes the dropdown's branch list stale;
+            // ahead/behind count updates don't.
             let branch_changed = !matches!(
                 current_branch_status.as_ref(),
                 Some(ChipValue::GitBranchStatus(current))
@@ -1621,7 +1631,7 @@ impl CurrentPrompt {
             );
             self.update_chip_value(&ContextChipKind::GitBranchStatus, Some(new_branch_status));
             if branch_changed {
-                self.refresh_git_branch_dropdown(ContextChipKind::GitBranchStatus, ctx);
+                self.clear_on_click_values(&ContextChipKind::GitBranchStatus);
             }
         }
 
