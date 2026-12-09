@@ -47,6 +47,7 @@ use warpui::{
     ViewUpdateError,
 };
 
+use self::gateway::ResolvedGateway;
 use crate::ai::agent::conversation::ConversationStatus;
 use crate::ai::agent::{
     AIAgentExchange, AIAgentInput, AIAgentOutput, AIAgentOutputStatus, BaseUserQuery,
@@ -120,6 +121,7 @@ mod environment_checkout_protocol;
 pub(crate) mod environment_preparation;
 mod error_classification;
 mod failure_output;
+pub(crate) mod gateway;
 pub(crate) mod git_credentials;
 pub(crate) mod harness;
 mod harness_outcome;
@@ -627,6 +629,9 @@ fn setup_failure_status_update(error: &AgentDriverError) -> TaskStatusUpdate {
     match error {
         AgentDriverError::SetupCommandFailed {
             command, output, ..
+        }
+        | AgentDriverError::AssignmentCommandFailed {
+            command, output, ..
         } => error_classification::setup_command_status_update(error, command, output.as_deref()),
         _ => TaskStatusUpdate::with_error_code(
             error.to_string(),
@@ -772,6 +777,7 @@ pub struct AgentDriverOptions {
     pub working_dir: PathBuf,
     /// Secrets to inject into the agent's terminal session.
     pub secrets: HashMap<String, ManagedSecretValue>,
+    pub(crate) gateway: Option<ResolvedGateway>,
     /// Supplies terminal variables that override secrets but precede provider and run variables.
     pub environment_variables: HashMap<String, String>,
     /// ID of the task being executed.
@@ -845,6 +851,7 @@ struct TerminalLaunchInputs {
 struct RunConfiguration {
     working_dir: PathBuf,
     resolved_env_vars: Arc<HashMap<OsString, OsString>>,
+    gateway: Option<ResolvedGateway>,
     preparation_file: Option<environment_preparation::PreparationFile>,
     harness_config_dir: Option<TempDir>,
     secrets: HashMap<String, ManagedSecretValue>,
@@ -889,6 +896,7 @@ fn split_run_options(
     let AgentDriverOptions {
         working_dir,
         secrets,
+        gateway,
         environment_variables,
         task_id,
         execution_id,
@@ -907,7 +915,7 @@ fn split_run_options(
         selected_harness,
         harness_transport,
         harness_transport_fallback,
-        third_party_harness_model_config,
+        mut third_party_harness_model_config,
         team_scope,
         bedrock_oidc_credentials,
         snapshot_disabled,
@@ -946,6 +954,28 @@ fn split_run_options(
                 _ => None,
             });
 
+    let gateway_config = gateway
+        .as_ref()
+        .map(|gateway| {
+            gateway
+                .validate()
+                .map_err(AgentDriverError::ConfigBuildFailed)?;
+            match harness::harness_kind(selected_harness, harness_transport)? {
+                HarnessKind::ThirdParty(harness) => harness.gateway_config(gateway),
+                _ => Err(AgentDriverError::ConfigBuildFailed(anyhow!(
+                    "Harness does not support gateway configuration"
+                ))),
+            }
+        })
+        .transpose()?;
+    if let Some(config) = &gateway_config {
+        third_party_harness_model_config
+            .get_or_insert_with(|| HarnessModelConfig {
+                model_id: String::new(),
+                reasoning_level: None,
+            })
+            .model_id = config.model.clone();
+    }
     let mut env_vars = build_secret_env_vars(&secrets, &environment_variables)?;
     env_vars.extend(
         environment_variables
@@ -970,6 +1000,9 @@ fn split_run_options(
         error,
     })?;
     env_vars.extend(harness_env);
+    if let Some(config) = gateway_config {
+        env_vars.extend(config.env);
+    }
     let credential_store_owner = credential_store_owner
         .or_else(|| task_id.map(|id| ManagedStoreOwner::Task(id.to_string())));
     if github_credential_mode == GitHubCredentialMode::RestrictedInstallation {
@@ -1037,6 +1070,7 @@ fn split_run_options(
         RunConfiguration {
             working_dir,
             resolved_env_vars: Arc::new(env_vars),
+            gateway,
             preparation_file,
             harness_config_dir,
             secrets,
@@ -1115,6 +1149,7 @@ pub struct AgentDriver {
     /// `build_runner` so harnesses can look up resolved secret values
     /// without re-deriving precedence.
     resolved_env_vars: Arc<HashMap<OsString, OsString>>,
+    gateway: Option<ResolvedGateway>,
     preparation_file: Option<environment_preparation::PreparationFile>,
     deferred_repositories: Vec<cloud_object_models::SourceRepo>,
     setup_vars: Option<setup_vars::SetupVars>,
@@ -1382,6 +1417,18 @@ pub enum AgentDriverError {
     },
     #[error("Environment setup failed: {message}")]
     SetupCommandTimedOut { message: String },
+    #[error("Assignment commands failed: {message}")]
+    AssignmentCommandFailed {
+        message: String,
+        command: String,
+        output: Option<String>,
+    },
+    #[error("Assignment commands failed: {message}")]
+    AssignmentCommandTimedOut { message: String },
+    #[error(
+        "The shell exited during assignment command `{command}`, so the run could not continue."
+    )]
+    AssignmentCommandExitedShell { command: String },
     #[error("Cloud provider setup failed")]
     CloudProviderSetupFailed(#[from] cloud_provider::CloudProviderSetupError),
     #[error("Could not resolve working directory {}", path.display())]
@@ -1566,6 +1613,19 @@ impl From<PrepareEnvironmentError> for AgentDriverError {
             PrepareEnvironmentError::SetupCommandTimedOut { .. } => {
                 AgentDriverError::SetupCommandTimedOut { message }
             }
+            PrepareEnvironmentError::AssignmentCommand { command, output } => {
+                AgentDriverError::AssignmentCommandFailed {
+                    message,
+                    command,
+                    output,
+                }
+            }
+            PrepareEnvironmentError::AssignmentCommandTimedOut { .. } => {
+                AgentDriverError::AssignmentCommandTimedOut { message }
+            }
+            PrepareEnvironmentError::AssignmentCommandExitedShell { command } => {
+                AgentDriverError::AssignmentCommandExitedShell { command }
+            }
             _ => AgentDriverError::EnvironmentSetupFailed(message),
         }
     }
@@ -1602,6 +1662,18 @@ impl AgentDriver {
         options: AgentDriverOptions,
         ctx: &mut AppContext,
     ) -> Result<ModelHandle<Self>, AgentDriverError> {
+        Self::create_with_terminal_factory(options, ctx, terminal::TerminalDriver::create)
+    }
+
+    fn create_with_terminal_factory(
+        options: AgentDriverOptions,
+        ctx: &mut AppContext,
+        create_terminal: impl FnOnce(
+            terminal::TerminalDriverOptions<'_>,
+            &mut AppContext,
+        )
+            -> Result<ModelHandle<terminal::TerminalDriver>, AgentDriverError>,
+    ) -> Result<ModelHandle<Self>, AgentDriverError> {
         // If we're not logged in, the root view will go to an auth screen, and all subsequent steps will fail.
         // This should be impossible, since we enforce login before reaching this point.
         if !AuthStateProvider::as_ref(ctx).get().is_logged_in() {
@@ -1627,7 +1699,7 @@ impl AgentDriver {
             )
         );
 
-        let terminal_driver = terminal::TerminalDriver::create(
+        let terminal_driver = create_terminal(
             terminal::TerminalDriverOptions {
                 working_dir: working_dir.clone(),
                 env_vars: HashMap::clone(&config.resolved_env_vars),
@@ -1692,6 +1764,7 @@ impl AgentDriver {
             working_dir,
             secrets: Arc::new(HashMap::new()),
             resolved_env_vars: Arc::new(HashMap::new()),
+            gateway: None,
             preparation_file: None,
             deferred_repositories: Vec::new(),
             setup_vars: None,
@@ -1751,6 +1824,7 @@ impl AgentDriver {
         let RunConfiguration {
             working_dir,
             resolved_env_vars,
+            gateway,
             preparation_file,
             harness_config_dir,
             secrets,
@@ -1785,6 +1859,7 @@ impl AgentDriver {
         } = config;
         self.working_dir = working_dir;
         self.resolved_env_vars = resolved_env_vars;
+        self.gateway = gateway;
         self.preparation_file = preparation_file;
         self.deferred_repositories = workspace
             .deferred_repos
@@ -1823,7 +1898,10 @@ impl AgentDriver {
         // A standby sandbox already prepared its workspace, and an assignment is accepted only
         // after `same_preparation` confirms it matches, so those results stand.
         self.workspace = match self.workspace.take() {
-            prepared @ Some(WorkspaceState::Prepared(_)) => prepared,
+            Some(WorkspaceState::Prepared(mut prepared)) => {
+                prepared.configuration.assignment_commands = workspace.assignment_commands;
+                Some(WorkspaceState::Prepared(prepared))
+            }
             Some(WorkspaceState::RunnerPrepared(_)) => {
                 Some(WorkspaceState::PendingRunner(workspace))
             }
@@ -2275,6 +2353,9 @@ impl AgentDriver {
                         | AgentDriverError::SetupCommandFailed { .. }
                         | AgentDriverError::SetupCommandTimedOut { .. }
                         | AgentDriverError::SetupCommandExitedShell { .. }
+                        | AgentDriverError::AssignmentCommandFailed { .. }
+                        | AgentDriverError::AssignmentCommandTimedOut { .. }
+                        | AgentDriverError::AssignmentCommandExitedShell { .. }
                 ) {
                     let _ = foreground_for_error
                         .spawn(|me, ctx| {
@@ -2581,6 +2662,17 @@ impl AgentDriver {
                 })
                 .await?;
             let workspace = workspace.ok_or(AgentDriverError::InvalidRuntimeState)?;
+            let assignment_commands = match &workspace {
+                WorkspaceState::Prepared(prepared) => {
+                    prepared.configuration.assignment_commands.clone()
+                }
+                WorkspaceState::Pending(workspace) | WorkspaceState::PendingRunner(workspace) => {
+                    workspace.assignment_commands.clone()
+                }
+                WorkspaceState::RunnerPrepared(_) => {
+                    return Err(AgentDriverError::InvalidRuntimeState);
+                }
+            };
             let runner_preparation = matches!(&workspace, WorkspaceState::PendingRunner(_));
             let (run_skills, cloned_repositories) = match workspace {
                 // A standby sandbox already cloned the repositories, ran the setup commands, and
@@ -2717,6 +2809,12 @@ impl AgentDriver {
                     return Err(AgentDriverError::InvalidRuntimeState);
                 }
             };
+            if !assignment_commands.is_empty() {
+                Self::run_assignment_commands(&foreground, assignment_commands, &setup_events)
+                    .await?;
+                Self::read_setup_vars(&foreground, true, matches!(&task.harness, HarnessKind::Oz))
+                    .await?;
+            }
             if matches!(&task.harness, HarnessKind::Oz) {
                 let managed_mcp_client = foreground
                     .spawn(|_, ctx| ServerApiProvider::as_ref(ctx).get_managed_mcp_client())
@@ -2940,6 +3038,41 @@ impl AgentDriver {
         }
     }
 
+    async fn run_assignment_commands(
+        foreground: &ModelSpawner<Self>,
+        commands: Vec<String>,
+        setup_events: &SetupClientEventReporter,
+    ) -> Result<(), AgentDriverError> {
+        if commands.is_empty() {
+            return Ok(());
+        }
+        let setup_events = setup_events.clone();
+        let result = foreground
+            .spawn(move |me, ctx| {
+                let working_dir = me.working_dir.clone();
+                me.terminal_driver.update(ctx, |_, ctx| {
+                    let spawner = ctx.spawner();
+                    async move {
+                        environment::run_shell_commands(
+                            &spawner,
+                            &working_dir,
+                            commands,
+                            environment::ShellCommandKind::Assignment,
+                            &setup_events,
+                        )
+                        .await
+                        .map_err(AgentDriverError::from)
+                    }
+                })
+            })
+            .await?
+            .await;
+        if let Err(error) = &result {
+            Self::linger_after_failure(foreground, "assignment_commands", error).await;
+        }
+        result
+    }
+
     /// Holds the agent process — and with it the run's shared session — open for the
     /// `--idle-on-fail` window before a setup failure propagates. A no-op without that flag.
     ///
@@ -2952,7 +3085,11 @@ impl AgentDriver {
         error: &AgentDriverError,
     ) {
         // The terminal may still be executing setup; do not retain it or accept debug turns.
-        if matches!(error, AgentDriverError::SetupCommandTimedOut { .. }) {
+        if matches!(
+            error,
+            AgentDriverError::SetupCommandTimedOut { .. }
+                | AgentDriverError::AssignmentCommandTimedOut { .. }
+        ) {
             log::warn!(
                 "Environment setup lifecycle: event=timeout_teardown stage={stage} retention_skipped=true"
             );
@@ -3189,6 +3326,9 @@ impl AgentDriver {
         foreground: &ModelSpawner<Self>,
         events: &SetupClientEventReporter,
     ) -> Result<(), AgentDriverError> {
+        if foreground.spawn(|me, _| me.gateway.is_some()).await? {
+            return Ok(());
+        }
         let harness_name = harness.cli_agent().command_prefix().to_owned();
 
         if let Some(cmd) = harness.auth_check_command() {
@@ -3624,11 +3764,12 @@ impl AgentDriver {
             }
         };
 
-        let (secrets, third_party_harness_model_config) = foreground
+        let (secrets, third_party_harness_model_config, gateway) = foreground
             .spawn(|me, _| {
                 (
                     Arc::clone(&me.secrets),
                     me.third_party_harness_model_config.clone(),
+                    me.gateway.clone(),
                 )
             })
             .await
@@ -3661,8 +3802,15 @@ impl AgentDriver {
             .spawn(|me, _| Arc::clone(&me.resolved_env_vars))
             .await
             .map_err(|_| AgentDriverError::InvalidRuntimeState)?;
-        let resume = foreground
-            .spawn(|me, _| me.resume_payload.take())
+        let (resume, shell_type) = foreground
+            .spawn(|me, ctx| {
+                let shell_type = me
+                    .terminal_driver
+                    .as_ref(ctx)
+                    .active_session_shell_type(ctx)
+                    .unwrap_or(ShellType::Bash);
+                (me.resume_payload.take(), shell_type)
+            })
             .await
             .map_err(|_| AgentDriverError::InvalidRuntimeState)?;
 
@@ -3678,6 +3826,7 @@ impl AgentDriver {
                 task_id,
                 server_api.clone(),
                 terminal_driver,
+                shell_type,
                 resume,
                 &resolved_env_vars,
                 &skill_dirs,
@@ -3685,6 +3834,7 @@ impl AgentDriver {
                 &secrets_for_harness,
                 &resolved_mcp_servers,
                 third_party_harness_model_config.as_ref(),
+                gateway.as_ref(),
             )?
             .into();
         runner

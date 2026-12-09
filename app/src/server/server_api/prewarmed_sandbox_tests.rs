@@ -343,6 +343,7 @@ fn configuration_uses_default_graphql_timeout_and_authentication() {
                 "githubCredentialContractVersion": 1,
                 "runnerPreparationContractVersion": 1,
                 "standbyCredentialRenewalContractVersion": 1,
+                "supportsAssignmentCommands": true,
                 "supportsDeferredRepositories": true,
                 "supportsAgentHooks": true,
                 "supportsDeferredAgentHooks": true
@@ -584,6 +585,7 @@ fn fresh_assignment_fixture_decodes_nullable_control_fields() {
         runtime_env,
         api_key,
         expires_at,
+        ..
     } = event
     else {
         panic!("expected assignment event");
